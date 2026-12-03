@@ -283,9 +283,10 @@ jobs:
           bases=$(jq -r '.[]' <<< "$BASES")
           # Loop gets $bases for "base", fed at loop end "done <<<". Preserve variable changes from loop iterations.
           while read -r base; do
+            # Only renovate/* branches: release-bump.yml opens PRs as the same app and approves them itself.
             prs=$(gh pr list --author "$AUTHOR" --base "$base" --state open \
-              --json number,headRefOid,reviewDecision,files,changedFiles \
-              --jq '.[] | select(.reviewDecision != "APPROVED") | tojson')
+              --json number,headRefName,headRefOid,reviewDecision,files,changedFiles \
+              --jq '.[] | select(.reviewDecision != "APPROVED" and (.headRefName | startswith("renovate/"))) | tojson')
             [ -n "$prs" ] || continue
             # Loop gets $prs for "item", fed at loop end "done <<<". Preserve variable changes from loop iterations.
             while IFS= read -r item; do

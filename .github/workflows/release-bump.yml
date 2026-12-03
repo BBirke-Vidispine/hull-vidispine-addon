@@ -1,0 +1,176 @@
+name: Release bump
+
+# Raises the patch version in Chart.yaml of each base branch whose release content changed since its
+# last version change, through an auto-merged pull request. The version decides the release: chart
+# version = image tag (azure-pipelines.yml).
+#
+# "Last release" = the last first-parent commit of the base branch that changed the "version:" line,
+# whether bumped here or by hand. The release tags cannot tell: chart-releaser puts them on the default
+# branch head, not on the released commit.
+
+on:
+  schedule:
+    - cron: "37 6 * * 3" # Wednesday 06:37 UTC, after the Renovate run of 02:37 has merged
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run (log only, create no branches/PRs)"
+        type: boolean
+        default: false
+      base_branches:
+        description: "Base branches to check, comma-separated. Empty = SCHEDULED_BASE_BRANCHES (in workflow file)."
+        type: string
+        default: ""
+      auto_merge:
+        description: "Approve and auto-merge the bump PRs"
+        type: boolean
+        default: true
+
+env:
+  # Only branches a release is built from. master and release-1.37 both carry 1.37.x: bumping both
+  # would release one version twice. Such a pair is refused below.
+  SCHEDULED_BASE_BRANCHES: "release-1.37, release-1.36"
+  CHART: hull-vidispine-addon/Chart.yaml
+  # Git pathspecs of what goes into a release: the chart package (without the helmignored tests) and
+  # the image. Changes elsewhere (workflows, ADO pipelines, Renovate config) need no release.
+  RELEASE_PATHS: "hull-vidispine-addon images :(exclude)hull-vidispine-addon/files/test"
+  BUMP_BRANCH_PREFIX: "release-bump/"
+
+permissions: {}
+
+concurrency:
+  group: release-bump
+
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    environment: renovate-vidispine-content-wf   # holds both apps' secrets
+    permissions:
+      contents: read   # checkout only; writes go through the app tokens
+    steps:
+      # The Renovate app writes branch, commit and PR. Its commits via the API are GitHub-signed.
+      - name: Generate GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          permission-contents: write        # bump branch + commit, auto-merge
+          permission-pull-requests: write   # open/update PR
+      # A PR author cannot approve its own PR, hence the separate approver app (see renovate.yml).
+      - name: Generate GitHub Approver App token
+        id: approver-app-token
+        if: ${{ github.event_name == 'schedule' || (inputs.auto_merge && !inputs.dry_run) }}
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.APPROVER_APP_ID }}
+          private-key: ${{ secrets.APPROVER_APP_PRIVATE_KEY }}
+          permission-pull-requests: write
+
+      - name: Checkout (full history, all branches and tags)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Bump changed base branches
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          APPROVER_TOKEN: ${{ steps.approver-app-token.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+          BASE_INPUT: ${{ inputs.base_branches || env.SCHEDULED_BASE_BRANCHES }}
+          DRY_RUN: ${{ github.event_name != 'schedule' && inputs.dry_run }}
+          AUTO_MERGE: ${{ github.event_name == 'schedule' || inputs.auto_merge }}
+        run: |
+          set -euo pipefail
+          errors=0
+          read -ra paths <<< "$RELEASE_PATHS"
+
+          # Version in Chart.yaml of branch $1. Same expression as azure-pipelines.yml, which takes the image tag from it.
+          version_of() {
+            git show "origin/$1:$CHART" | sed -nE 's/^version:[[:space:]]*"?([^"[:space:]]+)"?[[:space:]]*$/\1/p'
+          }
+
+          bases=$(tr ',' '\n' <<< "$BASE_INPUT" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | grep -v '^$' | sort -u)
+          # Two bases on the same version are one release line: each would get the same new version.
+          dupes=$(while read -r b; do version_of "$b"; done <<< "$bases" | sort | uniq -d)
+          if [ -n "$dupes" ]; then
+            echo "::error::Base branches share version(s) $(tr '\n' ' ' <<< "$dupes")- check only the one each release is built from."
+            exit 1
+          fi
+
+          while read -r base; do
+            head=$(git rev-parse "origin/$base")
+            version=$(version_of "$base")
+            if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::$base: version '$version' in $CHART is not major.minor.patch."
+              errors=$((errors + 1)); continue
+            fi
+            # --first-parent: merge commits are diffed against the base branch's previous state.
+            last=$(git log --first-parent -1 --format=%H -G'^version:' "$head" -- "$CHART")
+            changed=$(git diff --name-only "$last" "$head" -- "${paths[@]}")
+            if [ -z "$changed" ]; then
+              echo "$base: $version unchanged since ${last:0:7}, no bump."
+              continue
+            fi
+            new="${version%.*}.$(( ${version##*.} + 1 ))"
+            if git rev-parse -q --verify "refs/tags/hull-vidispine-addon-$new" > /dev/null; then
+              echo "::error::$base: $new is already released (tag hull-vidispine-addon-$new)."
+              errors=$((errors + 1)); continue
+            fi
+            echo "$base: $version -> $new, changed since ${last:0:7}:"
+            echo "$changed" | sed 's/^/  /'
+            echo "- \`$base\`: $version -> $new" >> "$GITHUB_STEP_SUMMARY"
+            [ "$DRY_RUN" != "true" ] || continue
+
+            chart_file=$(mktemp)
+            git show "$head:$CHART" | sed -E "s/^(version:[[:space:]]*\"?)${version//./\\.}/\1$new/" > "$chart_file"
+            written=$(sed -nE 's/^version:[[:space:]]*"?([^"[:space:]]+)"?[[:space:]]*$/\1/p' "$chart_file")
+            if [ "$written" != "$new" ]; then
+              echo "::error::$base: bumping $CHART gave version '$written', expected $new."
+              errors=$((errors + 1)); continue
+            fi
+            branch="$BUMP_BRANCH_PREFIX$base"
+            title="chore(release): bump chart version to $new [$base]"
+            body=$(printf 'Release content changed since the last version change (%s..%s):\n\n%s\n\nCreated by the workflow "%s", run %s.' \
+              "${last:0:7}" "${head:0:7}" "$(sed 's/^/- `/;s/$/`/' <<< "$changed")" "$GITHUB_WORKFLOW" \
+              "$GITHUB_SERVER_URL/$GH_REPO/actions/runs/$GITHUB_RUN_ID")
+
+            # The bump branch starts at the base head, also when left over from an earlier run.
+            if gh api "repos/$GH_REPO/git/ref/heads/$branch" > /dev/null 2>&1; then
+              gh api -X PATCH "repos/$GH_REPO/git/refs/heads/$branch" -f sha="$head" -F force=true > /dev/null
+            else
+              gh api "repos/$GH_REPO/git/refs" -f ref="refs/heads/$branch" -f sha="$head" > /dev/null
+            fi
+            # Commit through the API: GitHub signs it, author is the app's bot.
+            commit=$(jq -n --arg repo "$GH_REPO" --arg branch "$branch" --arg head "$head" --arg msg "$title" \
+                --arg path "$CHART" --arg contents "$(base64 -w0 "$chart_file")" '{
+                  query: "mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid } } }",
+                  variables: { input: { branch: { repositoryNameWithOwner: $repo, branchName: $branch },
+                    expectedHeadOid: $head, message: { headline: $msg },
+                    fileChanges: { additions: [ { path: $path, contents: $contents } ] } } } }' \
+              | gh api graphql --input - --jq '.data.createCommitOnBranch.commit.oid')
+
+            pr=$(gh pr list --head "$branch" --base "$base" --state open --json number --jq '.[0].number // empty')
+            if [ -n "$pr" ]; then
+              gh pr edit "$pr" --title "$title" --body "$body" > /dev/null
+            else
+              pr=$(gh pr create --head "$branch" --base "$base" --title "$title" --body "$body" | sed 's|.*/||')
+            fi
+            echo "$base: PR #$pr at ${commit:0:7}."
+            [ "$AUTO_MERGE" = "true" ] || continue
+
+            # Approve only the commit created above; a push to the branch since then needs a manual review.
+            if [ "$(gh pr view "$pr" --json headRefOid --jq .headRefOid)" != "$commit" ]; then
+              echo "::warning::$base: PR #$pr not approved, branch changed after the bump commit."
+              continue
+            fi
+            if ! response=$(GH_TOKEN="$APPROVER_TOKEN" gh api "repos/$GH_REPO/pulls/$pr/reviews" -f event=APPROVE \
+                -f commit_id="$commit" -f body="Automatic approval of a release version bump (commit $commit)."); then
+              echo "::error::$base: PR #$pr approval failed: $response"
+              errors=$((errors + 1)); continue
+            fi
+            # Squash, like the Renovate PRs: one version-change commit on the base branch.
+            gh pr merge "$pr" --auto --squash || { echo "::error::$base: auto-merge of PR #$pr failed."; errors=$((errors + 1)); }
+          done <<< "$bases"
+          exit $(( errors > 255 ? 255 : errors ))
